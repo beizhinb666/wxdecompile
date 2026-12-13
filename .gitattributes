@@ -1,0 +1,20 @@
+# 统一换行，保证 Windows 下双击即可运行
+* text=auto
+
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+*.md  text eol=lf
+*.json text eol=lf
+LICENSE text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# 二进制
+*.exe binary
+*.dll binary
+*.zip binary
+*.7z  binary
+*.png binary
+*.ico binary

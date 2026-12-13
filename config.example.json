@@ -1,0 +1,17 @@
+{
+  "version": "1.0.0",
+  "wechatInstall": "",
+  "wechatExe": "",
+  "appletRoots": [],
+  "customPackDir": "",
+  "lastAppId": "",
+  "lastOutput": "",
+  "traceEagleDir": "",
+  "reaDir": "",
+  "capturePort": 8787,
+  "usePx": false,
+  "keepWork": false,
+  "author": "北执",
+  "authorQQ": "3598620439",
+  "repo": "https://github.com/beizhinb666/wxdecompile/"
+}

@@ -1,0 +1,18 @@
+# ---- 运行时（体积大，不纳入版本控制，用 安装运行时.cmd 补齐）----
+runtime/
+tools/
+
+# ---- 运行产物 / 临时文件 ----
+output/
+work/
+logs/
+*.log
+
+# ---- 本地配置（含本机路径，不上传）----
+config.json
+
+# ---- 系统文件 ----
+Thumbs.db
+desktop.ini
+.DS_Store
+*.swp
