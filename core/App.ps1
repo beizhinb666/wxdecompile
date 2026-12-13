@@ -41,6 +41,7 @@ function Show-Menu {
     Write-Host ''
     Write-Host '   反编译' -ForegroundColor DarkCyan
     Write-Host '     [4]  一键反编译 + 混淆修复          <<< 推荐' -ForegroundColor Green
+    Write-Host '          （自动识别加密方式并解密，明文/加密/V1MMWX 变体全兼容）' -ForegroundColor DarkGray
     Write-Host '     [5]  仅反编译（不做修复）'
     Write-Host '     [6]  仅解包（不还原代码）'
     Write-Host '     [7]  混淆修复（对已有产物）'

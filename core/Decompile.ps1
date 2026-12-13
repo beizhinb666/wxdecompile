@@ -136,14 +136,22 @@ function Invoke-DecompileFlow {
     }
 
     Write-Host ''
-    Write-Step '加密还原预处理（V1MMWX）...'
+    Write-Step '自动识别加密方式并解密...'
+    Write-Host ''
     $dec = Update-StageDecrypt -StageDir $stage -AppId $appId
+
+    Write-Host ''
     if ($dec.Encrypted -eq 0) {
         Write-Ok ('全部 ' + $dec.Total + ' 个包均为明文，无需解密')
     } else {
-        Write-Ok ('加密包 ' + $dec.Encrypted + ' 个 → 已还原 ' + $dec.Decrypted + ' 个')
+        Write-Ok ('识别出加密包 ' + $dec.Encrypted + ' 个 → 已还原 ' + $dec.Decrypted + ' 个')
+        if ($dec.Methods.Count -gt 0) {
+            foreach ($k in $dec.Methods.Keys) {
+                Write-Note ('命中算法：' + $k + ' × ' + $dec.Methods[$k])
+            }
+        }
         if ($dec.Failed -gt 0) {
-            Write-Warn ($dec.Failed.ToString() + ' 个还原失败，将交给 wedecode 兜底处理')
+            Write-Warn ($dec.Failed.ToString() + ' 个未还原，将交给 wedecode 兜底处理')
         }
     }
 
@@ -151,7 +159,11 @@ function Invoke-DecompileFlow {
     Write-Key 'AppID' $appId
     Write-Key '来源目录' $inputDir
     Write-Key '包文件数' ([string]$copied)
-    Write-Key '加密还原' $(if ($dec.Encrypted -gt 0) { '内置解密（PBKDF2-SHA1 + AES-256-CBC + XOR）' } else { '无需解密' })
+    Write-Key '明文包' ([string]$dec.Plain)
+    Write-Key '加密包' ([string]$dec.Encrypted)
+    Write-Key '已还原' ([string]$dec.Decrypted)
+    if ($dec.Failed -gt 0) { Write-Key '未还原' ([string]$dec.Failed) }
+    Write-Key '加密识别' $(if ($dec.Encrypted -gt 0) { '自动识别 + 结构校验择优（5 种候选算法）' } else { '无需解密' })
 
     # ---------- 输出目录 ----------
     $outDir = Join-Path $script:OutputDir (New-OutputDirName $appId $version)

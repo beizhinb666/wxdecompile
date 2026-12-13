@@ -1,23 +1,26 @@
 ﻿<#
-  微信小程序逆向分析工具箱 —— wxapkg 加密还原（V1MMWX）
+  微信小程序逆向分析工具箱 —— wxapkg 加密识别与还原
   作者：北执    QQ：3598620439
   仓库：https://github.com/beizhinb666/wxdecompile/
 
-  PC 微信把小程序包加密后，文件头 6 字节固定为 V1MMWX。还原算法：
+  自动识别流程（不靠猜，靠结构校验择优）：
 
-    1) AES 密钥
-         key = PBKDF2-HMAC-SHA1(password = 小程序 AppID,
-                                salt     = "saltiest",
-                                iterations = 1000,
-                                dkLen    = 32) 取前 16 字节
-    2) AES 解密
-         iv      = "the iv: 16 bytes."（16 字节 ASCII）
-         对去掉 6 字节文件头后的 1024 字节做 AES-128-CBC 解密（无填充）
-    3) XOR 还原
-         取解密结果前 1023 字节作为明文头部
-         剩余字节逐字节 XOR，密钥 = AppID 倒数第二个字符的 ASCII 值
-    4) 明文校验
-         正确还原后的 wxapkg 首字节为 0xBE，随后可完整解析文件索引表
+    1) 先判断是否明文        首字节 0xBE + 第 13 字节 0xED + 索引表可完整遍历
+    2) 再看文件头魔数        V1MMWX = PC 微信加密
+    3) 都不是则进入候选算法  逐个尝试，谁的结果能通过结构校验就用谁
+
+  候选算法（按命中率排序）：
+    A. V1MMWX 标准      跳 6 字节头 + AES-256-CBC + 余下 XOR(AppID 倒数第 2 字符)
+    B. V1MMWX AES-128   同上，但密钥只取 PBKDF2 前 16 字节（旧版微信）
+    C. 无文件头变体     从偏移 0 开始 AES-256-CBC（魔数被抹掉的包）
+    D. XOR 末位变体     XOR 密钥改用 AppID 最后一个字符
+    E. 无 XOR 变体      只做 AES，不做 XOR
+
+  AES 参数（全变体共用）：
+    key = PBKDF2-HMAC-SHA1(password = 小程序 AppID, salt = "saltiest",
+                           iterations = 1000, dkLen = 32)
+    iv  = "the iv: 16 bytes"（16 字节 ASCII，注意结尾没有句点）
+    解密 1024 字节，取前 1023 字节作为明文头部
 
   注意：这里的 AppID 是小程序 ID（wx 开头 18 位），不是登录账号的 wxid。
 #>
@@ -44,45 +47,255 @@ function Get-WxapkgMagic {
     } catch { return '' }
 }
 
+# ---------------------------------------------------------------- 结构校验（流式，只读索引区）
+
 function Test-WxapkgStructure {
     param([string]$Path)
 
     $r = [pscustomobject]@{ Valid = $false; FileCount = 0; Size = 0; Reason = '' }
+    $fs = $null
+
     try {
-        $b = [System.IO.File]::ReadAllBytes($Path)
-    } catch {
-        $r.Reason = '读取失败'
+        $fi = New-Object System.IO.FileInfo($Path)
+        $r.Size = $fi.Length
+        if ($fi.Length -lt 18) { $r.Reason = '文件过短'; return $r }
+
+        $fs = [System.IO.File]::OpenRead($Path)
+        $head = New-Object byte[] 18
+        $n = 0
+        while ($n -lt 18) {
+            $k = $fs.Read($head, $n, 18 - $n)
+            if ($k -le 0) { break }
+            $n += $k
+        }
+        if ($n -lt 18) { $r.Reason = '文件过短'; return $r }
+
+        if ($head[0]  -ne 0xBE) { $r.Reason = ('首字节不是 0xBE，实际 0x{0:X2}' -f $head[0]);  return $r }
+        if ($head[13] -ne 0xED) { $r.Reason = ('第 13 字节不是 0xED，实际 0x{0:X2}' -f $head[13]); return $r }
+
+        $indexEnd = [long](Read-U32BE $head 5) + 18
+        if ($indexEnd -gt $fi.Length -or $indexEnd -lt 18) { $r.Reason = '索引区长度异常'; return $r }
+
+        $count = [int](Read-U32BE $head 14)
+        if ($count -le 0 -or $count -gt 200000) { $r.Reason = ('文件数异常: ' + $count); return $r }
+        $r.FileCount = $count
+
+        # 索引区全在文件前部，只读这一段，避免整文件读入内存
+        $buf = New-Object byte[] $indexEnd
+        $fs.Position = 0
+        $read = 0
+        while ($read -lt $indexEnd) {
+            $k = $fs.Read($buf, $read, $indexEnd - $read)
+            if ($k -le 0) { break }
+            $read += $k
+        }
+        if ($read -lt $indexEnd) { $r.Reason = '索引区读取不完整'; return $r }
+
+        $p = 18
+        for ($i = 0; $i -lt $count; $i++) {
+            if (($p + 4) -gt $indexEnd) { $r.Reason = '索引越界(名称长度)'; return $r }
+            $nameLen = [int](Read-U32BE $buf $p); $p += 4
+            if ($nameLen -le 0 -or $nameLen -gt 4096 -or ($p + $nameLen) -gt $indexEnd) { $r.Reason = '索引越界(名称)'; return $r }
+            $p += $nameLen
+            if (($p + 8) -gt $indexEnd) { $r.Reason = '索引越界(偏移/长度)'; return $r }
+            $off  = [long](Read-U32BE $buf $p); $p += 4
+            $size = [long](Read-U32BE $buf $p); $p += 4
+            if (($off + $size) -gt $fi.Length) { $r.Reason = '数据区越界'; return $r }
+        }
+
+        $r.Valid = $true
         return $r
+    } catch {
+        $r.Reason = ('读取失败: ' + $_.Exception.Message)
+        return $r
+    } finally {
+        if ($fs) { try { $fs.Close() } catch { } }
     }
-    $r.Size = $b.Length
+}
 
-    if ($b.Length -lt 18) { $r.Reason = '文件过短'; return $r }
-    if ($b[0] -ne 0xBE)  { $r.Reason = ('首字节不是 0xBE，实际 0x{0:X2}' -f $b[0]); return $r }
-    if ($b[13] -ne 0xED) { $r.Reason = ('第 13 字节不是 0xED，实际 0x{0:X2}' -f $b[13]); return $r }
+# ---------------------------------------------------------------- 加密方式识别
 
-    $indexEnd = [long](Read-U32BE $b 5) + 18
-    if ($indexEnd -gt $b.Length -or $indexEnd -lt 18) { $r.Reason = '索引区长度异常'; return $r }
+function Get-WxapkgCryptoInfo {
+    param([string]$Path)
 
-    $count = [int](Read-U32BE $b 14)
-    if ($count -le 0 -or $count -gt 200000) { $r.Reason = ('文件数异常: ' + $count); return $r }
-    $r.FileCount = $count
-
-    $p = 18
-    for ($i = 0; $i -lt $count; $i++) {
-        if (($p + 4) -gt $b.Length) { $r.Reason = '索引越界(名称长度)'; return $r }
-        $nameLen = [int](Read-U32BE $b $p); $p += 4
-        if ($nameLen -le 0 -or $nameLen -gt 4096 -or ($p + $nameLen) -gt $b.Length) { $r.Reason = '索引越界(名称)'; return $r }
-        $p += $nameLen
-        if (($p + 8) -gt $b.Length) { $r.Reason = '索引越界(偏移/长度)'; return $r }
-        $off  = [long](Read-U32BE $b $p); $p += 4
-        $size = [long](Read-U32BE $b $p); $p += 4
-        if (($off + $size) -gt $b.Length) { $r.Reason = '数据区越界'; return $r }
+    $r = [pscustomobject]@{
+        Kind      = 'Unknown'   # Plain / V1MMWX / Broken / Unknown
+        Label     = '未知'
+        Magic     = ''
+        Valid     = $false
+        FileCount = 0
+        Size      = 0
+        Reason    = ''
     }
 
-    $r.Valid = $true
+    if (-not (Test-Path -LiteralPath $Path)) { $r.Reason = '文件不存在'; return $r }
+
+    $r.Magic = Get-WxapkgMagic $Path
+    $st = Test-WxapkgStructure $Path
+    $r.Valid = $st.Valid
+    $r.FileCount = $st.FileCount
+    $r.Size = $st.Size
+    $r.Reason = $st.Reason
+
+    if ($st.Valid) {
+        $r.Kind  = 'Plain'
+        $r.Label = '明文'
+    } elseif ($r.Magic -eq 'V1MMWX') {
+        $r.Kind  = 'V1MMWX'
+        $r.Label = 'V1MMWX 加密'
+    } elseif ($st.Reason -like '首字节不是 0xBE*') {
+        # 首字节都不对，说明整个头部被加密过
+        $r.Kind  = 'Unknown'
+        $r.Label = '加密（未知算法）'
+    } else {
+        # 首字节对但结构坏 —— 真损坏，或只加密了部分
+        $r.Kind  = 'Broken'
+        $r.Label = '结构损坏'
+    }
     return $r
 }
 
+# ---------------------------------------------------------------- 单候选解密
+
+function Invoke-WxapkgTryCandidate {
+    param(
+        [byte[]]$Bytes,
+        [string]$AppId,
+        [string]$OutFile,
+        [int]$HeadSkip,
+        [int]$KeyLen,
+        [int]$XorFromEnd        # 2 = AppID 倒数第 2 字符；1 = 最后一个字符；0 = 不做 XOR
+    )
+
+    $tailStart = $HeadSkip + 1024
+    if ($Bytes.Length -lt $tailStart) { return $false }
+
+    $salt = [System.Text.Encoding]::UTF8.GetBytes('saltiest')
+    $kdf  = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($AppId, $salt, 1000)
+    $key  = $kdf.GetBytes(32)
+    $kdf.Dispose()
+
+    $aes = [System.Security.Cryptography.Aes]::Create()
+    $aes.Mode    = [System.Security.Cryptography.CipherMode]::CBC
+    $aes.Padding = [System.Security.Cryptography.PaddingMode]::None
+    $aes.Key     = if ($KeyLen -eq 16) { [byte[]]($key[0..15]) } else { [byte[]]$key }
+    $aes.IV      = [System.Text.Encoding]::UTF8.GetBytes('the iv: 16 bytes')
+
+    $dec  = $aes.CreateDecryptor()
+    $head = $dec.TransformFinalBlock($Bytes, $HeadSkip, 1024)
+    $dec.Dispose()
+    $aes.Dispose()
+
+    $outLen = 1023 + ($Bytes.Length - $tailStart)
+    $out = New-Object byte[] $outLen
+    [Array]::Copy($head, 0, $out, 0, 1023)
+
+    if ($XorFromEnd -gt 0) {
+        $xorKey = [byte][char]$AppId[$AppId.Length - $XorFromEnd]
+        $j = 1023
+        for ($i = $tailStart; $i -lt $Bytes.Length; $i++) {
+            $out[$j] = $Bytes[$i] -bxor $xorKey
+            $j++
+        }
+    } elseif ($tailStart -lt $Bytes.Length) {
+        [Array]::Copy($Bytes, $tailStart, $out, 1023, $Bytes.Length - $tailStart)
+    }
+
+    [System.IO.File]::WriteAllBytes($OutFile, $out)
+    return $true
+}
+
+# ---------------------------------------------------------------- 自动识别 + 解密
+
+function Invoke-WxapkgAutoDecrypt {
+    param(
+        [string]$InFile,
+        [string]$OutFile,
+        [string]$AppId
+    )
+
+    $res = [pscustomobject]@{
+        Status    = 'fail'
+        Kind      = ''
+        Method    = ''
+        Message   = ''
+        OutFile   = ''
+        FileCount = 0
+    }
+
+    $info = Get-WxapkgCryptoInfo $InFile
+    $res.Kind = $info.Kind
+
+    # ---------- 明文：直接可用 ----------
+    if ($info.Kind -eq 'Plain') {
+        if ($OutFile -and $OutFile -ne $InFile) { Copy-Item -LiteralPath $InFile -Destination $OutFile -Force }
+        $res.Status    = 'plain'
+        $res.Method    = '明文'
+        $res.OutFile   = if ($OutFile) { $OutFile } else { $InFile }
+        $res.FileCount = $info.FileCount
+        $res.Message   = ('明文，索引 ' + $info.FileCount + ' 个文件')
+        return $res
+    }
+
+    if (-not $AppId -or $AppId -notmatch '^wx[0-9a-zA-Z]{6,}$') {
+        $res.Message = '需要小程序 AppID（wx 开头）才能解密'
+        return $res
+    }
+
+    if (-not $OutFile) { $OutFile = $InFile }
+    $tmp = $OutFile + '.try'
+
+    $bytes = $null
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($InFile)
+    } catch {
+        $res.Message = ('读取失败: ' + $_.Exception.Message)
+        return $res
+    }
+
+    $candidates = @(
+        @{ Name = 'V1MMWX 标准（AES-256 + XOR）'; Skip = 6; KeyLen = 32; Xor = 2 },
+        @{ Name = 'V1MMWX AES-128 变体';          Skip = 6; KeyLen = 16; Xor = 2 },
+        @{ Name = '无文件头（AES-256 + XOR）';     Skip = 0; KeyLen = 32; Xor = 2 },
+        @{ Name = 'V1MMWX XOR 末位变体';           Skip = 6; KeyLen = 32; Xor = 1 },
+        @{ Name = 'V1MMWX 无 XOR 变体';            Skip = 6; KeyLen = 32; Xor = 0 }
+    )
+
+    $tried = New-Object System.Collections.ArrayList
+    foreach ($c in $candidates) {
+        try {
+            if (-not (Invoke-WxapkgTryCandidate -Bytes $bytes -AppId $AppId -OutFile $tmp `
+                        -HeadSkip $c.Skip -KeyLen $c.KeyLen -XorFromEnd $c.Xor)) {
+                [void]$tried.Add($c.Name + '：文件过短')
+                continue
+            }
+        } catch {
+            [void]$tried.Add($c.Name + '：' + $_.Exception.Message)
+            continue
+        }
+
+        $st = Test-WxapkgStructure $tmp
+        if ($st.Valid) {
+            Move-Item -LiteralPath $tmp -Destination $OutFile -Force
+            $res.Status    = 'decrypted'
+            $res.Method    = $c.Name
+            $res.OutFile   = $OutFile
+            $res.FileCount = $st.FileCount
+            $res.Message   = ('解密成功（' + $c.Name + '），索引 ' + $st.FileCount + ' 个文件')
+            return $res
+        }
+        [void]$tried.Add($c.Name + '：' + $st.Reason)
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    $res.Status  = 'fail'
+    $res.Method  = ''
+    $res.Message = ('全部候选算法均未通过结构校验（' + $tried[0] + '）。AppID 可能不对，或不是 PC 微信的包')
+    return $res
+}
+
+# 兼容旧调用
 function Invoke-WxapkgDecrypt {
     param(
         [string]$InFile,
@@ -90,84 +303,7 @@ function Invoke-WxapkgDecrypt {
         [string]$AppId,
         [switch]$KeepOriginalIfPlain
     )
-
-    $res = [pscustomobject]@{ Status = 'fail'; Message = ''; OutFile = ''; FileCount = 0 }
-
-    if (-not (Test-Path -LiteralPath $InFile)) { $res.Message = '文件不存在'; return $res }
-
-    $magic = Get-WxapkgMagic $InFile
-    if ($magic -ne 'V1MMWX') {
-        # 未加密：直接判定明文
-        $st = Test-WxapkgStructure $InFile
-        if ($st.Valid) {
-            if ($OutFile -and $OutFile -ne $InFile) { Copy-Item -LiteralPath $InFile -Destination $OutFile -Force }
-            $res.Status = 'plain'
-            $res.OutFile = if ($OutFile) { $OutFile } else { $InFile }
-            $res.FileCount = $st.FileCount
-            $res.Message = '未加密，可直接使用'
-        } else {
-            $res.Message = ('不是有效 wxapkg（' + $st.Reason + '）')
-        }
-        return $res
-    }
-
-    if (-not $AppId -or $AppId -notmatch '^wx[0-9a-zA-Z]+$') {
-        $res.Message = '需要小程序 AppID（wx 开头）才能解密'
-        return $res
-    }
-
-    try {
-        $bytes = [System.IO.File]::ReadAllBytes($InFile)
-        if ($bytes.Length -lt 1030) { $res.Message = '加密文件过短'; return $res }
-
-        $salt = [System.Text.Encoding]::UTF8.GetBytes('saltiest')
-        $kdf  = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($AppId, $salt, 1000)
-        $key  = $kdf.GetBytes(32)
-        $kdf.Dispose()
-
-        $iv = [System.Text.Encoding]::UTF8.GetBytes('the iv: 16 bytes')
-
-        $aes = [System.Security.Cryptography.Aes]::Create()
-        $aes.Mode    = [System.Security.Cryptography.CipherMode]::CBC
-        $aes.Padding = [System.Security.Cryptography.PaddingMode]::None
-        $aes.Key     = [byte[]]$key          # 32 字节 -> AES-256-CBC
-        $aes.IV      = $iv
-
-        $dec  = $aes.CreateDecryptor()
-        $head = $dec.TransformFinalBlock($bytes, 6, 1024)
-        $dec.Dispose()
-        $aes.Dispose()
-
-        $xorKey = [byte][char]$AppId[$AppId.Length - 2]
-
-        $outLen = 1023 + ($bytes.Length - 1030)
-        $out = New-Object byte[] $outLen
-        [Array]::Copy($head, 0, $out, 0, 1023)
-        $j = 1023
-        for ($i = 1030; $i -lt $bytes.Length; $i++) {
-            $out[$j] = $bytes[$i] -bxor $xorKey
-            $j++
-        }
-
-        if (-not $OutFile) { $OutFile = $InFile }
-        [System.IO.File]::WriteAllBytes($OutFile, $out)
-
-        $st = Test-WxapkgStructure $OutFile
-        if ($st.Valid) {
-            $res.Status = 'decrypted'
-            $res.OutFile = $OutFile
-            $res.FileCount = $st.FileCount
-            $res.Message = ('解密成功，索引 ' + $st.FileCount + ' 个文件')
-        } else {
-            $res.Status = 'fail'
-            $res.OutFile = $OutFile
-            $res.Message = ('解密结果校验失败（' + $st.Reason + '），AppID 可能不对')
-        }
-        return $res
-    } catch {
-        $res.Message = ('解密异常: ' + $_.Exception.Message)
-        return $res
-    }
+    return (Invoke-WxapkgAutoDecrypt -InFile $InFile -OutFile $OutFile -AppId $AppId)
 }
 
 function Invoke-WxapkgDecryptBatch {
@@ -180,10 +316,12 @@ function Invoke-WxapkgDecryptBatch {
     $results = New-Object System.Collections.ArrayList
     foreach ($f in (Get-ChildItem -LiteralPath $Dir -Filter '*.wxapkg' -File -ErrorAction SilentlyContinue)) {
         $dst = Join-Path $OutDir $f.Name
-        $r = Invoke-WxapkgDecrypt -InFile $f.FullName -OutFile $dst -AppId $AppId
+        $r = Invoke-WxapkgAutoDecrypt -InFile $f.FullName -OutFile $dst -AppId $AppId
         [void]$results.Add([pscustomobject]@{
             File      = $f.Name
             Status    = $r.Status
+            Kind      = $r.Kind
+            Method    = $r.Method
             FileCount = $r.FileCount
             Message   = $r.Message
         })
@@ -191,31 +329,65 @@ function Invoke-WxapkgDecryptBatch {
     return $results
 }
 
-# ---------------------------------------------------------------- 反编译前的智能预处理
+# ---------------------------------------------------------------- 反编译前的自动识别预处理
 
 function Update-StageDecrypt {
     param([string]$StageDir, [string]$AppId)
 
-    $sum = [pscustomobject]@{ Total = 0; Encrypted = 0; Decrypted = 0; Plain = 0; Failed = 0 }
+    $sum = [pscustomobject]@{
+        Total     = 0
+        Encrypted = 0
+        Decrypted = 0
+        Plain     = 0
+        Broken    = 0
+        Failed    = 0
+        Methods   = @{}
+    }
     if (-not (Test-Path -LiteralPath $StageDir)) { return $sum }
 
-    $files = Get-ChildItem -LiteralPath $StageDir -Filter '*.wxapkg' -File -ErrorAction SilentlyContinue
-    $sum.Total = @($files).Count
+    $files = @(Get-ChildItem -LiteralPath $StageDir -Filter '*.wxapkg' -File -ErrorAction SilentlyContinue)
+    $sum.Total = $files.Count
+    if ($sum.Total -eq 0) { return $sum }
 
     foreach ($f in $files) {
-        $magic = Get-WxapkgMagic $f.FullName
-        if ($magic -ne 'V1MMWX') { $sum.Plain++; continue }
-        $sum.Encrypted++
+        $info = Get-WxapkgCryptoInfo $f.FullName
 
+        # ---------- 明文 ----------
+        if ($info.Kind -eq 'Plain') {
+            $sum.Plain++
+            Write-Host ('      · ' + (Pad-Display $f.Name 30) + '明文  ' + (Format-Size $f.Length) +
+                        '  索引 ' + $info.FileCount + ' 个文件') -ForegroundColor DarkGray
+            continue
+        }
+
+        # ---------- 损坏（首字节对但索引坏） ----------
+        if ($info.Kind -eq 'Broken') {
+            $sum.Broken++
+            $sum.Failed++
+            Write-Host ('      · ' + (Pad-Display $f.Name 30) + '结构损坏  ' + $info.Reason + '  已跳过') -ForegroundColor DarkYellow
+            Write-Log ('broken wxapkg: ' + $f.Name + ' ' + $info.Reason) 'WARN'
+            continue
+        }
+
+        # ---------- 加密：自动识别算法并解密 ----------
+        $sum.Encrypted++
         $tmp = $f.FullName + '.plain'
-        $r = Invoke-WxapkgDecrypt -InFile $f.FullName -OutFile $tmp -AppId $AppId
+        $r = Invoke-WxapkgAutoDecrypt -InFile $f.FullName -OutFile $tmp -AppId $AppId
+
         if ($r.Status -eq 'decrypted') {
-            # 校验通过才替换，失败保留原文件交给 wedecode 兜底
+            # 校验通过才替换；失败保留原文件交给 wedecode 兜底
             Move-Item -LiteralPath $tmp -Destination $f.FullName -Force
             $sum.Decrypted++
+            if (-not $sum.Methods.ContainsKey($r.Method)) { $sum.Methods[$r.Method] = 0 }
+            $sum.Methods[$r.Method] = $sum.Methods[$r.Method] + 1
+
+            Write-Host ('      · ' + (Pad-Display $f.Name 30) + $info.Label + ' -> 已还原  索引 ' +
+                        $r.FileCount + ' 个文件') -ForegroundColor Green
+            Write-Log ('decrypted ' + $f.Name + ' via ' + $r.Method)
         } else {
-            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
             $sum.Failed++
+            Write-Host ('      · ' + (Pad-Display $f.Name 30) + '还原失败  ' + $r.Message) -ForegroundColor Red
             Write-Log ('pre-decrypt failed: ' + $f.Name + ' ' + $r.Message) 'WARN'
         }
     }
@@ -225,49 +397,64 @@ function Update-StageDecrypt {
 # ---------------------------------------------------------------- 交互入口
 
 function Invoke-DecryptInteractive {
-    Write-Section 'wxapkg 加密还原（V1MMWX）'
+    Write-Section 'wxapkg 加密识别与还原'
 
-    Write-Host '   本工具内置 PC 微信 wxapkg 解密算法：' -ForegroundColor Cyan
-    Write-Host '     PBKDF2-SHA1(AppID, "saltiest", 1000) -> AES-128-CBC 前 1024 字节 -> 余下字节 XOR' -ForegroundColor DarkGray
+    Write-Host '   自动识别顺序：' -ForegroundColor Cyan
+    Write-Host '     1) 明文（0xBE + 0xED + 索引表可遍历）-> 直接用' -ForegroundColor DarkGray
+    Write-Host '     2) V1MMWX 文件头 -> 内置解密' -ForegroundColor DarkGray
+    Write-Host '     3) 都不是 -> 依次尝试 5 种候选算法，谁能通过结构校验就用谁' -ForegroundColor DarkGray
+    Write-Host '   AES 参数：PBKDF2-SHA1(AppID, "saltiest", 1000) + "the iv: 16 bytes"' -ForegroundColor DarkGray
     Write-Host ''
 
     Write-Host '     [1] 解密单个文件'
     Write-Host '     [2] 批量解密一个目录'
-    Write-Host '     [3] 仅检测加密状态 / 校验明文结构'
+    Write-Host '     [3] 仅识别加密方式 / 校验明文结构'
     Write-Host '     [0] 返回'
     Write-Host ''
     $c = Read-Text '请选择' '1'
 
     if ($c -eq '0' -or -not $c) { return }
 
+    # ---------- 仅识别 ----------
     if ($c -eq '3') {
         $p = Read-Text '请输入 .wxapkg 文件或目录路径'
         if (-not $p -or -not (Test-Path -LiteralPath $p)) { Write-Err '路径不存在'; return }
         $item = Get-Item -LiteralPath $p
-        $files = if ($item.PSIsContainer) { Get-ChildItem -LiteralPath $item.FullName -Filter '*.wxapkg' -File } else { @($item) }
+        $files = if ($item.PSIsContainer) { @(Get-ChildItem -LiteralPath $item.FullName -Filter '*.wxapkg' -File) } else { @($item) }
         if (@($files).Count -eq 0) { Write-Warn '没找到 .wxapkg 文件'; return }
 
         Write-Host ''
+        Write-Host ('   ' + (Pad-Display '文件' 34) + (Pad-Display '体积' 11) + (Pad-Display '识别结果' 16) + '说明') -ForegroundColor DarkCyan
+        Write-Host ('   ' + ('-' * 88)) -ForegroundColor DarkGray
         foreach ($f in $files) {
-            $magic = Get-WxapkgMagic $f.FullName
-            if ($magic -eq 'V1MMWX') {
-                Write-Host ('   [加密] ' + (Pad-Display $f.Name 40)) -ForegroundColor Yellow -NoNewline
-                Write-Host (Format-Size $f.Length) -ForegroundColor Gray
-            } else {
-                $st = Test-WxapkgStructure $f.FullName
-                $tag = if ($st.Valid) { '明文' } else { '异常' }
-                $color = if ($st.Valid) { 'Green' } else { 'Red' }
-                Write-Host ('   [' + $tag + '] ' + (Pad-Display $f.Name 40)) -ForegroundColor $color -NoNewline
-                Write-Host ((Format-Size $f.Length) + '  ' + $(if ($st.Valid) { '索引 ' + $st.FileCount + ' 个文件' } else { $st.Reason })) -ForegroundColor Gray
+            $info = Get-WxapkgCryptoInfo $f.FullName
+            $color = switch ($info.Kind) {
+                'Plain'   { 'Green' }
+                'V1MMWX'  { 'Yellow' }
+                'Broken'  { 'DarkYellow' }
+                default   { 'Red' }
             }
+            $note = if ($info.Kind -eq 'Plain') { '索引 ' + $info.FileCount + ' 个文件' } else { $info.Reason }
+            Write-Host ('   ' + (Pad-Display $f.Name 34) + (Pad-Display (Format-Size $f.Length) 11) +
+                        (Pad-Display $info.Label 16) + $note) -ForegroundColor $color
         }
         return
     }
 
+    # ---------- 单文件 ----------
     if ($c -eq '1') {
-        $p = Read-Text '请输入加密 .wxapkg 文件路径'
+        $p = Read-Text '请输入 .wxapkg 文件路径'
         if (-not $p -or -not (Test-Path -LiteralPath $p)) { Write-Err '文件不存在'; return }
         $p = (Resolve-Path -LiteralPath $p).Path
+
+        $info = Get-WxapkgCryptoInfo $p
+        Write-Host ''
+        Write-Key '识别结果' $info.Label
+
+        if ($info.Kind -eq 'Plain') {
+            Write-Ok ('明文，无需解密（索引 ' + $info.FileCount + ' 个文件）')
+            return
+        }
 
         $guess = ''
         if ($p -match '(wx[0-9a-zA-Z]{16})') { $guess = $Matches[1] }
@@ -275,20 +462,20 @@ function Invoke-DecryptInteractive {
 
         $out = [System.IO.Path]::ChangeExtension($p, $null) + '.plain.wxapkg'
         Write-Host ''
-        Write-Step '解密中...'
-        $r = Invoke-WxapkgDecrypt -InFile $p -OutFile $out -AppId $appId
+        Write-Step '自动识别并解密中...'
+        $r = Invoke-WxapkgAutoDecrypt -InFile $p -OutFile $out -AppId $appId
         if ($r.Status -eq 'decrypted') {
             Write-Ok $r.Message
+            Write-Key '命中算法' $r.Method
             Write-Key '输出文件' $r.OutFile
             Write-Key '体积' (Format-Size (Get-Item -LiteralPath $r.OutFile).Length)
-        } elseif ($r.Status -eq 'plain') {
-            Write-Ok $r.Message
         } else {
             Write-Err $r.Message
         }
         return
     }
 
+    # ---------- 批量 ----------
     if ($c -eq '2') {
         $p = Read-Text '请输入包含加密包的目录'
         if (-not $p -or -not (Test-Path -LiteralPath $p)) { Write-Err '目录不存在'; return }
@@ -300,17 +487,19 @@ function Invoke-DecryptInteractive {
 
         $outDir = Join-Path $p 'decrypted'
         Write-Host ''
-        Write-Step '批量解密中...'
+        Write-Step '批量识别并解密中...'
         $results = Invoke-WxapkgDecryptBatch -Dir $p -AppId $appId -OutDir $outDir
 
         Write-Host ''
         foreach ($r in $results) {
             $color = switch ($r.Status) { 'decrypted' { 'Green' } 'plain' { 'Gray' } default { 'Red' } }
-            Write-Host ('   [' + $r.Status + '] ' + (Pad-Display $r.File 36) + $r.Message) -ForegroundColor $color
+            $extra = if ($r.Method) { '  [' + $r.Method + ']' } else { '' }
+            Write-Host ('   [' + $r.Status + '] ' + (Pad-Display $r.File 32) + $r.Message + $extra) -ForegroundColor $color
         }
         $ok = @($results | Where-Object { $_.Status -eq 'decrypted' }).Count
+        $plain = @($results | Where-Object { $_.Status -eq 'plain' }).Count
         Write-Host ''
-        Write-Ok ('成功解密 ' + $ok + ' / ' + @($results).Count + ' 个文件')
+        Write-Ok ('解密 ' + $ok + ' 个，明文 ' + $plain + ' 个，共 ' + @($results).Count + ' 个文件')
         if ($ok -gt 0) { Write-Key '输出目录' $outDir }
         return
     }
