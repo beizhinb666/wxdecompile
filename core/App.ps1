@@ -27,6 +27,7 @@ $ToolkitRoot = Split-Path -Parent $here
 . (Join-Path $here 'Repair.ps1')
 . (Join-Path $here 'Audit.ps1')
 . (Join-Path $here 'Capture.ps1')
+. (Join-Path $here 'Clean.ps1')
 . (Join-Path $here 'Report.ps1')
 
 Initialize-Toolkit
@@ -54,6 +55,7 @@ function Show-Menu {
     Write-Host '     [C]  wedecode 可视化界面'
     Write-Host '     [D]  REA 深度分析联动'
     Write-Host '     [G]  wxapkg 加密还原（V1MMWX）'
+    Write-Host '     [H]  一键清理小程序缓存包'
     Write-Host '     [E]  我的产物管理'
     Write-Host '     [F]  清理临时文件'
     Write-Host ''
@@ -134,6 +136,7 @@ if ($Action) {
             'B' { Invoke-ReportOnly }
             'D' { Show-Doctor | Out-Null }
             'G' { Invoke-DecryptInteractive }
+            'H' { Invoke-CacheCleanInteractive }
             default { Write-Err ('未知动作: ' + $Action) }
         }
     } catch {
@@ -197,6 +200,7 @@ while (-not $exit) {
             'C' { Start-WedecodeUi; Pause-Screen }
             'D' { Invoke-ReaAnalyze; Pause-Screen }
             'G' { Invoke-DecryptInteractive; Pause-Screen }
+            'H' { Invoke-CacheCleanInteractive; Pause-Screen }
             'E' { Show-OutputList; Pause-Screen }
             'F' { Clear-WorkDir; Pause-Screen }
             '0' { $exit = $true }
