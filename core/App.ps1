@@ -168,7 +168,7 @@ while (-not $exit) {
             '3' {
                 Write-Section '扫描本机小程序包'
                 Write-Step '正在扫描微信缓存目录...'
-                $pkgs = Get-AppletPackages
+                $pkgs = @(Get-AppletPackages)
                 Show-PackageList $pkgs | Out-Null
                 if ($pkgs.Count -gt 0) {
                     Write-Host ''

@@ -215,7 +215,10 @@ function Get-AppletPackages {
 function Show-PackageList {
     param($Packages)
 
-    if (-not $Packages -or $Packages.Count -eq 0) {
+    # 只有一个包时，PowerShell 会把数组展开成单个对象，此时 .Count 为 $null
+    $Packages = @($Packages)
+
+    if ($Packages.Count -eq 0) {
         Write-Warn '没有扫描到任何小程序包。'
         Write-Note '请先在微信里打开一次目标小程序，然后回到这里重新扫描。'
         Write-Note '也可以把 .wxapkg 文件放进 work 目录，或使用菜单 [2] 指定自定义目录。'
@@ -245,6 +248,10 @@ function Show-PackageList {
 
 function Select-Package {
     param($Packages)
+
+    # 关键：强制转成数组。单个 PSCustomObject 的 .Count 是 $null，
+    # 会让 Read-Number 的上限变成 0，出现「请输入 0 ~ 0 之间的数字」。
+    $Packages = @($Packages)
 
     if (-not (Show-PackageList $Packages)) { return $null }
 

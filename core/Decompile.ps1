@@ -85,7 +85,7 @@ function Invoke-DecompileFlow {
     }
 
     Write-Step '扫描本机小程序包...'
-    $packages = Get-AppletPackages
+    $packages = @(Get-AppletPackages)
     Write-Host ''
 
     Write-Host '   目标选择方式：' -ForegroundColor Cyan
