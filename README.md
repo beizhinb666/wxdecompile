@@ -1,7 +1,6 @@
 # 微信小程序逆向分析工具箱 v1.0.0
 
 > 微信小程序逆向一体化工具箱：自动识别加密 → 解密 → 反编译 → 混淆修复 → 接口抓取 → 源码审计，双击一个 cmd 跑完。
-> 特别注意：从仓库克隆好时，请先双击“点我启动”然后选择菜单1功能进行项目依赖自检并进行安装补全，安装补全依赖时请使用vpn;或直接下载发行版ZIP文件即可
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue.svg)]()
@@ -9,7 +8,8 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)]()
 
 ---
-
+## 特别注意
+从仓库克隆好时，请先双击“点我启动”然后选择菜单1功能进行项目依赖自检并进行安装补全，安装补全依赖时请使用vpn;或直接下载发行版ZIP文件即可
 ## 这是什么
 
 `wxdecompile` 工具箱面向 PC 微信 3.x / 4.x 的小程序缓存，把「拿到包 → 还原成可读工程 → 看清它在请求什么」这条链路全部收进一个终端菜单。
