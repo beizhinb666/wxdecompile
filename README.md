@@ -1,6 +1,7 @@
 # 微信小程序逆向分析工具箱 v1.0.0
 
 > 微信小程序逆向一体化工具箱：自动识别加密 → 解密 → 反编译 → 混淆修复 → 接口抓取 → 源码审计，双击一个 cmd 跑完。
+> 特别注意：从仓库克隆好时，请先双击“点我启动”然后选择菜单1功能进行项目依赖自检并进行安装补全，安装补全依赖时请使用vpn;或直接下载发行版ZIP文件即可
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue.svg)]()
